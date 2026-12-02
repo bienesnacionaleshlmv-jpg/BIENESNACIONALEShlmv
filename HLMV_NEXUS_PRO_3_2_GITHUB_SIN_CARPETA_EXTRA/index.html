@@ -1482,10 +1482,15 @@ async function openBienEditById(id){
     area && area.jefeNombre ? `<option value="jefe" ${bien.personaTipo==='jefe'?'selected':''}>${esc(area.jefeNombre)} (Jefe de área)</option>` : '',
     ...empleados.map(e=>`<option value="emp:${e.id}" ${bien.personaTipo==='empleado'&&bien.personaId===e.id?'selected':''}>${esc(e.nombre)}</option>`)
   ].join('');
+  const historialNumero = Array.isArray(bien.historialCambiosNumeroInventario) ? bien.historialCambiosNumeroInventario.slice(-5).reverse() : [];
+  const historialNumeroHtml = historialNumero.length
+    ? '<div class="tool-note"><b>Historial de números de inventario</b><ol style="margin:6px 0 0;padding-left:20px;">' + historialNumero.map(h=>'<li>'+esc(h.numeroAnterior||'')+' → '+esc(h.numeroNuevo||'')+' · '+esc(h.fecha||'')+(h.usuario?' · '+esc(h.usuario):'')+'</li>').join('') + '</ol></div>'
+    : '';
   openModal(`
     <h3>Editar bien</h3>${bien.descargado?'<p class="bn-alert">Este bien figura descargado. Solo administración puede modificarlo o reactivarlo.</p>':''}
-    <div class="field"><label>Número de inventario</label><input type="text" id="fNumInvEdit" value="${esc(bien.numeroInventario)}" ${bien.sinSIAFI?'':'disabled style="opacity:.55;"'}></div>
-    ${bien.sinSIAFI?'<p class="tool-note">Este bien no tiene número SIAFI confirmado. Cuando lo verifiques, escribe aquí el número real para reemplazar el identificador provisional PEND-.</p>':''}
+    <div class="field"><label>Número de inventario</label><input type="text" id="fNumInvEdit" maxlength="100" autocomplete="off" value="${esc(bien.numeroInventario)}"></div>
+    <p class="tool-note">Puedes corregir el número de inventario. El sistema comprobará que no esté asignado a otro bien y guardará el número anterior en el historial. El QR asociado a este bien se conserva.</p>
+    ${historialNumeroHtml}
     <div class="field"><label>Descripción del bien</label><input id="fDescBien" type="text" value="${esc(bien.descripcion)}"></div>
     <div class="field"><label>Área de ubicación (traslado)</label><select id="fBienArea" onchange="if(this.value!==window.__editArea.id){document.getElementById('fPersona').value='';document.getElementById('fPersona').disabled=true;}else{document.getElementById('fPersona').disabled=false;}">${(window.__allAreas||[]).map(a=>`<option value="${esc(a.id)}" ${a.id===bien.areaId?'selected':''}>${esc(a.nombre)}</option>`).join('')}</select></div>
     <div class="field"><label>Marca</label><input id="fMarca" type="text" value="${esc(bien.marca||'')}"></div>
@@ -1525,18 +1530,21 @@ async function updateBien(id){
   const selectedArea = document.getElementById('fBienArea').value;
   if(selectedArea!==area.id){personaTipo=null;personaId=null;}
   const patch = {descripcion, numeroSerie, marca, modelo, numeroFicha, color, precio, fechaAdquisicion, personaTipo, personaId,areaId:selectedArea};
-  const pendiente=window.__editBien?.sinSIAFI && window.__editBien.id===id;
-  if(numeroNuevo && numeroNuevo!==window.__editBien?.numeroInventario && pendiente){
-    if(!/^\d{4,20}$/.test(numeroNuevo)){toast('Escribe un número SIAFI numérico válido antes de reemplazar el código provisional.');return;}
-    patch.numeroInventario=numeroNuevo;patch.sinSIAFI=false;
+  const numeroAnterior=String(window.__editBien?.numeroInventario||'').trim();
+  if(!numeroNuevo){toast('El número de inventario es obligatorio.');return;}
+  const cambioNumero=numeroNuevo!==numeroAnterior;
+  if(cambioNumero){
+    if(numeroNuevo.length>100){toast('El número de inventario no puede superar 100 caracteres.');return;}
+    patch.numeroInventario=numeroNuevo;
+    patch.sinSIAFI=/^PEND-/i.test(numeroNuevo);
   }
   try{
     if(fileInput.files && fileInput.files[0]){
       patch.fotoURL = await uploadPhoto(fileInput.files[0], 'bienes');
     }
     await DB.doc('bienes/'+id).update(patch);
-    closeModal(); toast('Bien actualizado.'); if(patch.numeroInventario)location.hash='#/bien/'+encodeURIComponent(patch.numeroInventario);else render();
-  }catch(e){ toast('No se pudo actualizar el bien.'); }
+    closeModal(); toast(cambioNumero?'Número de inventario actualizado. Se conservó el QR.':'Bien actualizado.'); if(cambioNumero)location.hash='#/bien/'+encodeURIComponent(numeroNuevo);else render();
+  }catch(e){ toast(e.message||'No se pudo actualizar el bien.'); }
 }
 
 // ---------- Descargo interno de bienes: no elimina registro ni QR ----------
