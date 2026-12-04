@@ -81,8 +81,8 @@ async function cleanDoc(db,col,d,id){
   d.numeroInventario=fmt(d.numeroInventario);d.descripcion=fmt(d.descripcion);
   if(!d.numeroInventario||!d.descripcion||d.numeroInventario.length>100||d.descripcion.length>1000)fail('Número de inventario y descripción obligatorios.');
   if(!await getDoc(db,'areas',fmt(d.areaId)))fail('Selecciona un área existente.');
-  const duplicado=await sql(db,`SELECT id FROM docs WHERE collection='bienes' AND upper(json_extract(data,'$.numeroInventario'))=upper(?) AND id != ? LIMIT 1`,d.numeroInventario,id||'');
-  if(duplicado)fail('Ya existe ese número de inventario.');
+  const duplicado=await sql(db,`SELECT id FROM docs WHERE collection='bienes' AND id != ? AND (upper(json_extract(data,'$.numeroInventario'))=upper(?) OR EXISTS (SELECT 1 FROM json_each(data,'$.historialCambiosNumeroInventario') h WHERE upper(json_extract(h.value,'$.numeroAnterior'))=upper(?))) LIMIT 1`,id||'',d.numeroInventario,d.numeroInventario);
+  if(duplicado)fail('Ese número ya está asignado o figura en el historial de otro bien.');
   if(d.personaTipo==='jefe')d.personaId=d.areaId;
   else if(d.personaTipo==='empleado'){const emp=await getDoc(db,'empleados',fmt(d.personaId));if(!emp||emp.areaId!==d.areaId)fail('Responsable no pertenece al área.');}
   else {d.personaTipo=null;d.personaId=null;}
@@ -111,15 +111,33 @@ async function writeDoc(req,db,user,method){
  const incoming={...old,...(b.data||{})};
  if(col==='bienes'){
    if(old?.descargado&&user.role!=='administrador')fail('Un bien descargado solo puede modificarse por administración.',403);
-   const exclusive=['descargado','fechaDescargo','motivoDescargo','referenciaDescargo','descargadoPor','fechaReactivacion','motivoReactivacion','historialDescargos'];
+   const exclusive=['descargado','fechaDescargo','motivoDescargo','referenciaDescargo','descargadoPor','fechaReactivacion','motivoReactivacion','historialDescargos','historialCambiosNumeroInventario'];
    for(const key of exclusive){if(old&&Object.prototype.hasOwnProperty.call(old,key))incoming[key]=old[key];else delete incoming[key];}
  }
  const data=await cleanDoc(db,col,validateData(incoming),id);
+ const cambioNumero=col==='bienes'&&!!old&&fmt(old.numeroInventario)!==fmt(data.numeroInventario);
+ const updatedAt=now();
+ if(col==='bienes'){
+  const historial=Array.isArray(old?.historialCambiosNumeroInventario)?old.historialCambiosNumeroInventario:[];
+  data.historialCambiosNumeroInventario=historial;
+  if(cambioNumero){
+   data.historialCambiosNumeroInventario=[...historial,{
+    fecha:updatedAt,
+    numeroAnterior:fmt(old.numeroInventario),
+    numeroNuevo:fmt(data.numeroInventario),
+    usuario:fmt(user.name||user.username)||'Usuario del sistema',
+    rol:fmt(user.role)
+   }].slice(-100);
+  }
+ }
  const dest=method==='POST'?((col==='hospital'&&id==='info')?'info':numId()):id;
- try{if(method==='POST')await run(db,'INSERT INTO docs(collection,id,data,updated) VALUES(?,?,?,?)',col,dest,JSON.stringify(data),now());
- else await run(db,'UPDATE docs SET data=?,updated=? WHERE collection=? AND id=?',JSON.stringify(data),now(),col,dest);
- }catch(e){if(/UNIQUE/i.test(e.message))fail('El bien ya existe.');throw e;}
- await record(db,method==='POST'?'crear':'actualizar',col,dest,data.numeroInventario||data.nombre||'');return {id:dest};
+ try{if(method==='POST')await run(db,'INSERT INTO docs(collection,id,data,updated) VALUES(?,?,?,?)',col,dest,JSON.stringify(data),updatedAt);
+ else await run(db,'UPDATE docs SET data=?,updated=? WHERE collection=? AND id=?',JSON.stringify(data),updatedAt,col,dest);
+ }catch(e){if(/UNIQUE/i.test(e.message))fail('Ya existe ese número de inventario.');throw e;}
+ const auditAction=cambioNumero?'cambio_numero_inventario':method==='POST'?'crear':'actualizar';
+ const auditDetails=cambioNumero?`Número anterior: ${fmt(old.numeroInventario)} → nuevo: ${fmt(data.numeroInventario)}; usuario: ${fmt(user.name||user.username)}`:data.numeroInventario||data.nombre||'';
+ await record(db,auditAction,col,dest,auditDetails);
+ return {id:dest,numeroCambiado:cambioNumero};
 }
 async function userList(db){const r=await all(db,'SELECT id,username,name,role,active,created FROM users ORDER BY username');return {users:r};}
 async function handleUsers(req,db,user){role(user,'administrador');if(req.method==='GET')return userList(db);
@@ -428,7 +446,7 @@ async function importExcel(req,db,user,preview){
 // QR publicos: URL aleatoria de 128 bits. No se permite consultar el inventario completo sin sesion.
 const publicQrPath=(token)=>'/api/public/ficha/'+token;
 async function publicQrLink(db,numero,originUrl){
- const asset=await sql(db,`SELECT id FROM docs WHERE collection='bienes' AND upper(json_extract(data,'$.numeroInventario'))=upper(?) LIMIT 1`,numero);
+ const asset=await sql(db,`SELECT id FROM docs WHERE collection='bienes' AND (upper(json_extract(data,'$.numeroInventario'))=upper(?) OR EXISTS (SELECT 1 FROM json_each(data,'$.historialCambiosNumeroInventario') h WHERE upper(json_extract(h.value,'$.numeroAnterior'))=upper(?))) ORDER BY CASE WHEN upper(json_extract(data,'$.numeroInventario'))=upper(?) THEN 0 ELSE 1 END LIMIT 1`,numero,numero,numero);
  if(!asset)fail('Bien no registrado.',404);
  await run(db,'INSERT OR IGNORE INTO public_qr(asset_id,token,created) VALUES(?,?,?)',asset.id,numId(),now());
  const row=await sql(db,'SELECT token FROM public_qr WHERE asset_id=?',asset.id);
